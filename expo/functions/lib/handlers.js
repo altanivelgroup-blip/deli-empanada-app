@@ -5,10 +5,9 @@ const {
   PaymentError,
   integritySignature,
   checkOrderForSigning,
-  checkTransactionMatchesOrder,
-  orderStatusFor,
   verifyEventChecksum,
 } = require('./wompi');
+const { applyWompiTransaction } = require('./payments');
 
 const ORDERS = 'pedidos';
 const TRANSACTION_ID_PATTERN = /^[0-9A-Za-z_-]{3,80}$/;
@@ -95,21 +94,15 @@ function createHandlers(deps) {
       }
 
       const transaction = await fetchTransaction(body.transactionId);
-      checkTransactionMatchesOrder(transaction, order);
-      const status = orderStatusFor(transaction.status);
-
-      // A paid order never goes back to another status.
-      if (order.status !== 'paid') {
-        await ref.update({
-          transactionId: transaction.id,
-          paymentStatus: transaction.status,
-          status,
-          updatedAt: serverTimestamp(),
-        });
-      }
+      // Wompi is called outside the Firestore transaction; the order is re-checked inside it.
+      const result = await applyWompiTransaction(db, ref, transaction, {
+        serverTimestamp,
+        onMismatch: 'throw',
+        requireSameTransaction: true,
+      });
       return res.status(200).json({
         transactionStatus: transaction.status,
-        orderStatus: order.status === 'paid' ? 'paid' : status,
+        orderStatus: result.orderStatus,
       });
     } catch (error) {
       return sendError(res, error, 'confirmWompiPayment');
@@ -142,25 +135,23 @@ function createHandlers(deps) {
       }
 
       const doc = snapshot.docs[0];
-      const order = doc.data();
+      let result;
       try {
-        checkTransactionMatchesOrder(transaction, order);
+        result = await applyWompiTransaction(db, doc.ref, transaction, {
+          serverTimestamp,
+          onMismatch: 'flag',
+        });
       } catch (error) {
-        log.error('[wompiWebhook] transaction does not match order', doc.id, error.code);
-        await doc.ref.update({ paymentStatus: 'MISMATCH', updatedAt: serverTimestamp() });
+        // Not retryable (order deleted, not a card order): acknowledge so Wompi stops resending.
+        if (!(error instanceof PaymentError)) throw error;
+        log.warn('[wompiWebhook] order not updated', doc.id, error.code);
+        return res.status(200).json({ message: error.code });
+      }
+      if (result.outcome === 'mismatch') {
+        log.error('[wompiWebhook] transaction does not match order', doc.id, result.code);
         return res.status(200).json({ message: 'mismatch' });
       }
-
-      const status = orderStatusFor(transaction.status);
-      if (order.status !== 'paid') {
-        await doc.ref.update({
-          transactionId: transaction.id,
-          paymentStatus: transaction.status,
-          status,
-          updatedAt: serverTimestamp(),
-        });
-      }
-      return res.status(200).json({ message: 'processed', orderStatus: order.status === 'paid' ? 'paid' : status });
+      return res.status(200).json({ message: 'processed', orderStatus: result.orderStatus });
     } catch (error) {
       return sendError(res, error, 'wompiWebhook');
     }

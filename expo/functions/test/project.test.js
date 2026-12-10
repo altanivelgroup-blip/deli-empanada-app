@@ -23,7 +23,8 @@ test('server delivery fee matches the checkout screen', () => {
 });
 
 function clientFiles(dir) {
-  const skip = new Set(['node_modules', 'functions', '.expo', 'dist', 'assets']);
+  // functions/ and firestore-rules-tests/ are server-side code and emulator tests, never bundled into the app.
+  const skip = new Set(['node_modules', 'functions', 'firestore-rules-tests', '.expo', 'dist', 'assets']);
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     if (skip.has(entry.name) || entry.name.startsWith('.')) return [];
     const full = path.join(dir, entry.name);

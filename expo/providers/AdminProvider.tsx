@@ -3,7 +3,8 @@ import createContextHook from '@nkzw/create-context-hook';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Order, Employee, DailyStats, WeeklyStats, MonthlyStats, OrderStatus, NotificationSettings } from '@/types/admin';
-import { db } from '@/config/firebase';
+import { auth, db } from '@/config/firebase';
+import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { saveCompletedOrderHistoricalSale } from '@/services/reportingService';
 
 const STORAGE_KEYS = {
@@ -94,7 +95,12 @@ export const [AdminProvider, useAdmin] = createContextHook(() => {
         })) : [];
         
         const employeesData = storedEmployees ? JSON.parse(storedEmployees) : generateMockEmployees();
-        const userData = storedUser ? JSON.parse(storedUser) : null;
+        // With Firebase, staff access comes from the Firebase session (checked by Firestore rules),
+        // so a saved local user alone is not enough to restore it.
+        const userData = storedUser && !auth ? JSON.parse(storedUser) : null;
+        if (storedUser && auth) {
+          AsyncStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+        }
 
         setOrders(ordersData);
         setEmployees(employeesData);
@@ -114,6 +120,17 @@ export const [AdminProvider, useAdmin] = createContextHook(() => {
     };
 
     loadData();
+  }, []);
+
+  // Firebase session ended (signed out, token revoked): drop the local staff session too.
+  useEffect(() => {
+    if (!auth) return;
+    return onAuthStateChanged(auth, (firebaseUser) => {
+      if (!firebaseUser) {
+        setCurrentUser(null);
+        AsyncStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+      }
+    });
   }, []);
 
   // Save orders to storage whenever they change
@@ -172,8 +189,46 @@ export const [AdminProvider, useAdmin] = createContextHook(() => {
     updateOrderStatus(orderId, 'accepted', employeeId);
   }, [updateOrderStatus]);
 
+  const loginWithFirebase = useCallback(async (email: string, password: string): Promise<{ success: boolean; user?: Employee; error?: string }> => {
+    if (!auth) return { success: false, error: 'Credenciales inválidas' };
+    try {
+      const credential = await signInWithEmailAndPassword(auth, email, password);
+      // Staff role and branch are custom claims set by the owner (functions/scripts/set-staff-claims.js).
+      const token = await credential.user.getIdTokenResult(true);
+      const role = token.claims.role;
+      if (token.claims.staff !== true || (role !== 'manager' && role !== 'kitchen')) {
+        await signOut(auth);
+        return { success: false, error: 'Esta cuenta no tiene acceso de personal' };
+      }
+      const branch = token.claims.branch;
+      const employee: Employee = {
+        id: role === 'manager' ? 'mgr_1' : branch === 'nuevo' ? 'emp_2' : 'emp_1',
+        name: credential.user.displayName || (role === 'manager' ? 'Gerente' : 'Empleado'),
+        email: (credential.user.email || email).toLowerCase(),
+        role,
+        isActive: true,
+        permissions: {
+          viewOrders: true,
+          manageOrders: true,
+          viewAnalytics: role === 'manager',
+          viewRevenue: role === 'manager',
+          manageEmployees: role === 'manager'
+        }
+      };
+      setCurrentUser(employee);
+      AsyncStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(employee));
+      return { success: true, user: employee };
+    } catch {
+      return { success: false, error: 'Credenciales inválidas' };
+    }
+  }, []);
+
   const login = useCallback(async (email: string, password: string): Promise<{ success: boolean; user?: Employee; error?: string }> => {
-    // Mock login with role-based authentication
+    if (auth) {
+      return loginWithFirebase(email, password);
+    }
+
+    // Without Firebase configured (preview only): local demo login. It reaches no real orders.
     const credentials = {
       'maria@deliempanada.com': { password: 'admin123', role: 'manager', name: 'María González', id: 'mgr_1' },
       'employee1@deliempanada.com': { password: 'work123', role: 'kitchen', name: 'Empleado Norte', id: 'emp_1' },
@@ -203,11 +258,18 @@ export const [AdminProvider, useAdmin] = createContextHook(() => {
     }
     
     return { success: false, error: 'Credenciales inválidas' };
-  }, []);
+  }, [loginWithFirebase]);
 
   const logout = useCallback(async () => {
     setCurrentUser(null);
     AsyncStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+    if (auth) {
+      try {
+        await signOut(auth);
+      } catch (error) {
+        console.error('Error signing out of Firebase:', error);
+      }
+    }
   }, []);
 
   // Analytics functions

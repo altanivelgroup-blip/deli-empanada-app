@@ -7,21 +7,74 @@ const SECRETS = {
   WOMPI_EVENTS_SECRET: 'test_events_FAKE_SECRET_FOR_TESTS',
 };
 
-/** Minimal in-memory stand-in for the Firestore calls the handlers make. */
+/**
+ * Minimal in-memory stand-in for the Firestore calls the handlers make.
+ * runTransaction behaves like Firestore's optimistic transactions: reads record
+ * each document's version, and the commit retries the whole function when a
+ * document it read was written by someone else in the meantime.
+ * hooks.afterTransactionRead(id, attempt) can pause a transaction between its
+ * read and its commit, to force a race in tests.
+ */
 function fakeDb(initial = {}) {
   const docs = new Map(Object.entries(initial).map(([id, data]) => [id, { ...data }]));
+  const versions = new Map([...docs.keys()].map((id) => [id, 0]));
+  const hooks = { afterTransactionRead: null };
+  const stats = { transactions: 0, attempts: 0, conflicts: 0, directUpdates: 0 };
+
+  function write(id, patch) {
+    if (!docs.has(id)) throw new Error('missing doc');
+    docs.set(id, { ...docs.get(id), ...patch });
+    versions.set(id, (versions.get(id) || 0) + 1);
+  }
+
+  const snapshotOf = (id) => ({ id, exists: docs.has(id), data: () => ({ ...docs.get(id) }) });
+
   const docRef = (id) => ({
     id,
     async get() {
-      return { exists: docs.has(id), data: () => ({ ...docs.get(id) }) };
+      return snapshotOf(id);
     },
     async update(patch) {
-      if (!docs.has(id)) throw new Error('missing doc');
-      docs.set(id, { ...docs.get(id), ...patch });
+      stats.directUpdates += 1;
+      write(id, patch);
     },
   });
+
+  async function runTransaction(fn) {
+    stats.transactions += 1;
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      stats.attempts += 1;
+      const readVersions = new Map();
+      const writes = [];
+      const tx = {
+        async get(ref) {
+          readVersions.set(ref.id, versions.get(ref.id));
+          const snapshot = snapshotOf(ref.id);
+          if (hooks.afterTransactionRead) await hooks.afterTransactionRead(ref.id, attempt);
+          return snapshot;
+        },
+        update(ref, patch) {
+          writes.push([ref.id, patch]);
+          return tx;
+        },
+      };
+      const result = await fn(tx);
+      const conflict = [...readVersions].some(([id, version]) => versions.get(id) !== version);
+      if (conflict) {
+        stats.conflicts += 1;
+        continue;
+      }
+      for (const [id, patch] of writes) write(id, patch);
+      return result;
+    }
+    throw new Error('transaction aborted after too many conflicts');
+  }
+
   return {
     docs,
+    hooks,
+    stats,
+    runTransaction,
     collection(name) {
       if (name !== 'pedidos') throw new Error(`unexpected collection ${name}`);
       return {

@@ -1,0 +1,130 @@
+rules_version = '2';
+
+// Deli Empanada Firestore rules.
+//
+// Who is who:
+// - Guests (no sign-in) place orders. They cannot read, change or delete any order.
+// - Staff sign in with Firebase Auth. The owner gives each staff account custom claims with
+//   functions/scripts/set-staff-claims.js: { staff: true, role: 'manager' | 'kitchen', branch?: 'viejo' | 'nuevo' }.
+//   The manager sees every order; kitchen staff see only their branch's orders.
+// - Payment fields (paid status, transactionId, paymentStatus, signedAt) are written only by the
+//   Cloud Functions, through the Admin SDK, which these rules do not apply to.
+//
+// Deploying this file replaces the rules for the whole database, so every collection the app
+// uses is listed below. Anything not listed is denied.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isStaff() {
+      return signedIn()
+        && request.auth.token.get('staff', false) == true
+        && request.auth.token.get('role', '') in ['manager', 'kitchen'];
+    }
+
+    function isManager() {
+      return isStaff() && request.auth.token.get('role', '') == 'manager';
+    }
+
+    // Manager: any order. Kitchen staff: orders of the branch in their claims.
+    function staffCanSee(order) {
+      return isManager()
+        || (isStaff() && request.auth.token.get('branch', '') == order.branch);
+    }
+
+    // A signed-in customer (not staff) may see only orders saved with their own uid.
+    function isOwnerCustomer(order) {
+      return signedIn() && !isStaff() && order.userId == request.auth.uid;
+    }
+
+    function baseOrderKeys() {
+      return ['userId', 'customerName', 'contact', 'address', 'deliveryType', 'branch',
+              'notes', 'items', 'totalAmount', 'paymentMethod', 'status', 'createdAt'];
+    }
+
+    function validOrderBase(d) {
+      return d.keys().hasAll(baseOrderKeys())
+        && (d.userId == 'guest' || (signedIn() && d.userId == request.auth.uid))
+        && d.customerName is string && d.customerName.size() > 0 && d.customerName.size() <= 120
+        && d.contact is string && d.contact.size() <= 40
+        && d.address is string && d.address.size() <= 300
+        && d.deliveryType in ['delivery', 'pickup']
+        && d.branch in ['viejo', 'nuevo']
+        && d.notes is string && d.notes.size() <= 1000
+        && d.items is list && d.items.size() > 0 && d.items.size() <= 50
+        && d.totalAmount is number && d.totalAmount > 0
+        && d.createdAt == request.time;
+    }
+
+    // Cash order, exactly as checkout writes it.
+    function validCashOrder(d) {
+      return validOrderBase(d)
+        && d.keys().hasOnly(baseOrderKeys())
+        && d.paymentMethod == 'efectivo'
+        && d.status == 'pending';
+    }
+
+    // Card order before payment. It can never start as paid or carry a transaction id;
+    // only the payment functions move it on.
+    function validCardOrder(d) {
+      return validOrderBase(d)
+        && d.keys().hasOnly(baseOrderKeys().concat(['paymentStatus', 'reference', 'amountInCents', 'currency']))
+        && d.paymentMethod == 'tarjeta'
+        && d.status == 'pending_payment'
+        && d.paymentStatus == 'CHECKOUT_STARTED'
+        && d.reference is string && d.reference.matches('^DE[0-9A-Za-z_-]{6,60}$')
+        && d.amountInCents is int && d.amountInCents > 0
+        && d.currency == 'COP';
+    }
+
+    // Statuses staff move an order through from the orders screen. Not 'paid', not 'pending_payment'.
+    function staffStatus(status) {
+      return status in ['preparing', 'out_for_delivery', 'delivered', 'payment_failed'];
+    }
+
+    function validStaffUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return changed.hasOnly(['status', 'updatedAt', 'completedAt', 'assignedTo'])
+        && (!changed.hasAny(['status']) || staffStatus(request.resource.data.status))
+        && (!changed.hasAny(['updatedAt']) || request.resource.data.updatedAt == request.time)
+        && (!changed.hasAny(['completedAt']) || request.resource.data.completedAt == request.time);
+    }
+
+    match /pedidos/{orderId} {
+      allow get, list: if staffCanSee(resource.data) || isOwnerCustomer(resource.data);
+      allow create: if validCashOrder(request.resource.data) || validCardOrder(request.resource.data);
+      allow update: if staffCanSee(resource.data) && validStaffUpdate();
+      allow delete: if isManager();
+    }
+
+    // Older orders collection read by the Firebase provider: staff only.
+    match /orders/{orderId} {
+      allow read, create, update: if isStaff();
+      allow delete: if isManager();
+    }
+
+    // Sales history and report totals, written when staff mark an order delivered.
+    match /ventas_historicas/{saleId} {
+      allow read, create, update: if isStaff();
+      allow delete: if isManager();
+    }
+
+    match /estadisticas_agregadas/{aggregateId} {
+      allow read, create, update: if isStaff();
+      allow delete: if isManager();
+    }
+
+    // One-time archive and its control document: manager only.
+    match /orders_archive/{archiveId} {
+      allow read, write: if isManager();
+    }
+
+    match /system_control/{controlId} {
+      allow read, write: if isManager();
+    }
+  }
+}

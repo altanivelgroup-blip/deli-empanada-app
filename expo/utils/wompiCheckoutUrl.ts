@@ -39,8 +39,7 @@ export function buildWompiCheckoutUrl(params: WompiCheckoutParams): string {
     const cleanPhone = phone.replace(/\D/g, '');
     urlParams.push(`customer-data:phone-number=${encodeURIComponent(`+57${cleanPhone}`)}`);
     urlParams.push(`customer-data:phone-number-prefix=${encodeURIComponent('+57')}`);
-    urlParams.push(`customer-data:legal-id=${encodeURIComponent(cleanPhone)}`);
-    urlParams.push(`customer-data:legal-id-type=${encodeURIComponent('CC')}`);
+    // No legal-id here: the phone number is not the customer's ID document (CC).
   }
 
   return `https://checkout.wompi.co/p/?${urlParams.join('&')}`;

@@ -22,7 +22,20 @@ describe('buildWompiCheckoutUrl', () => {
     expect(url).toContain(`signature:integrity=${'a'.repeat(64)}`);
     expect(url).toContain('customer-data:full-name=Cliente%20Prueba');
     expect(url).toContain('customer-data:phone-number=%2B573001234567');
-    expect(url).toContain('customer-data:legal-id=3001234567');
+    expect(url).toContain('customer-data:phone-number-prefix=%2B57');
+  });
+
+  test('never sends the phone number as the customer ID document (CC)', () => {
+    const url = buildWompiCheckoutUrl({
+      publicKey: 'pub_test_abc', amountInCents: 1500000, currency: 'COP', reference: 'DE1765330000000123456',
+      redirectUrl: 'https://x.co', signature: 'c'.repeat(64), customerName: 'Cliente', customerPhone: '300 123 4567',
+    });
+    expect(url).not.toContain('legal-id');
+    expect(url).not.toContain('legal-id-type');
+    expect(url).not.toContain('=CC');
+    expect(url).not.toContain('legal-id=3001234567');
+    expect(url).toContain('customer-data:phone-number=%2B573001234567');
+    expect(url).toContain('customer-data:phone-number-prefix=%2B57');
   });
 
   test('omits empty customer data', () => {
