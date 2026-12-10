@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -18,7 +18,16 @@ import { useAdmin } from '@/providers/AdminProvider';
 import WompiCheckout from '@/components/WompiCheckout';
 import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/config/firebase';
-import * as Crypto from 'expo-crypto';  // For SHA-256 hashing
+import { buildWompiCheckoutUrl, createPaymentReference } from '@/utils/wompiCheckoutUrl';
+import {
+  confirmWompiPayment,
+  isPaymentsApiConfigured,
+  paymentErrorMessage,
+  requestWompiSignature,
+  WompiTransactionStatus,
+} from '@/services/paymentsApi';
+
+const PAYMENT_CURRENCY = 'COP';
 
 export default function CheckoutScreen() {
   const { getTotalPrice, clearCart, cart } = useCart();
@@ -28,6 +37,8 @@ export default function CheckoutScreen() {
   const [paymentMethod, setPaymentMethod] = useState<'efectivo' | 'tarjeta'>('efectivo');
   const [showWompi, setShowWompi] = useState(false);
   const [wompiUrl, setWompiUrl] = useState('');
+  const [isPreparingPayment, setIsPreparingPayment] = useState(false);
+  const pendingOrderRef = useRef<{ id: string; reference: string } | null>(null);
   const [formData, setFormData] = useState({
     name: '',
     phone: '',
@@ -43,6 +54,8 @@ export default function CheckoutScreen() {
   }, [currentUser]);
 
   const handleSubmit = () => {
+    if (isPreparingPayment) return;
+
     if (!formData.name || !formData.phone) {
       Alert.alert('Error', 'Por favor completa los campos obligatorios');
       return;
@@ -60,19 +73,31 @@ export default function CheckoutScreen() {
     }
   };
 
+  const buildOrderBase = () => ({
+    userId: 'guest',
+    customerName: formData.name,
+    contact: formData.phone,
+    address: deliveryType === 'delivery' ? formData.address : 'Recoger en tienda',
+    deliveryType,
+    branch,
+    notes: formData.notes || '',
+    items: cart.map(item => ({
+      id: item.id,
+      name: item.name,
+      quantity: item.quantity,
+      price: item.price,
+    })),
+    totalAmount: total,
+  });
+
   const handleCardPayment = async () => {
     const publicKey = process.env.EXPO_PUBLIC_WOMPI_PUBLIC_KEY;
     const redirectUrl = process.env.EXPO_PUBLIC_WOMPI_REDIRECT_URL;
-    const integritySecret = process.env.EXPO_PUBLIC_WOMPI_INTEGRITY_SECRET;
-    const currency = process.env.EXPO_PUBLIC_CURRENCY ?? process.env.EXPO_PUBLIC_CURRENC ?? 'COP';
-    const reference = `DE${Date.now()}`;
-    const cents = Math.round(total * 100);
 
     const missingVars: string[] = [];
     if (!publicKey) missingVars.push('EXPO_PUBLIC_WOMPI_PUBLIC_KEY');
     if (!redirectUrl) missingVars.push('EXPO_PUBLIC_WOMPI_REDIRECT_URL');
-    if (!integritySecret) missingVars.push('EXPO_PUBLIC_WOMPI_INTEGRITY_SECRET');
-    if (!currency) missingVars.push('EXPO_PUBLIC_CURRENCY');
+    if (!isPaymentsApiConfigured()) missingVars.push('EXPO_PUBLIC_PAYMENTS_API_URL');
 
     if (missingVars.length > 0) {
       Alert.alert(
@@ -82,59 +107,61 @@ export default function CheckoutScreen() {
       return;
     }
 
-    const signatureString = `${reference}${cents}${currency}${integritySecret}`;
-    const signature = await Crypto.digestStringAsync(
-      Crypto.CryptoDigestAlgorithm.SHA256,
-      signatureString,
-      { encoding: Crypto.CryptoEncoding.HEX }
-    );
-    // Build URL manually to avoid URLSearchParams encoding colons in parameter names
-    // Wompi requires literal colons in parameter names like "signature:integrity"
-    const urlParams: string[] = [
-      `public-key=${encodeURIComponent(String(publicKey))}`,
-      `amount-in-cents=${encodeURIComponent(String(cents))}`,
-      `currency=${encodeURIComponent(currency)}`,
-      `reference=${encodeURIComponent(reference)}`,
-      `redirect-url=${encodeURIComponent(String(redirectUrl))}`,
-      `signature:integrity=${encodeURIComponent(signature)}`,
-    ];
-
-    if (formData.name && formData.name.trim()) {
-      urlParams.push(`customer-data:full-name=${encodeURIComponent(formData.name.trim())}`);
-    }
-    
-    if (formData.phone && formData.phone.trim()) {
-      const cleanPhone = formData.phone.replace(/\D/g, '');
-      urlParams.push(`customer-data:phone-number=${encodeURIComponent(`+57${cleanPhone}`)}`);
-      urlParams.push(`customer-data:phone-number-prefix=${encodeURIComponent('+57')}`);
-      urlParams.push(`customer-data:legal-id=${encodeURIComponent(cleanPhone)}`);
-      urlParams.push(`customer-data:legal-id-type=${encodeURIComponent('CC')}`);
+    if (!db) {
+      Alert.alert('Error en el Pago', 'No pudimos registrar tu pedido. Por favor intenta nuevamente o paga en efectivo.');
+      return;
     }
 
-    const url = `https://checkout.wompi.co/p/?${urlParams.join('&')}`;
+    setIsPreparingPayment(true);
+    try {
+      // The order is saved first; the backend recomputes its total and signs only that amount.
+      const reference = createPaymentReference();
+      const amountInCents = Math.round(total * 100);
+      const orderRef = await addDoc(collection(db, 'pedidos'), {
+        ...buildOrderBase(),
+        paymentMethod: 'tarjeta',
+        status: 'pending_payment',
+        paymentStatus: 'CHECKOUT_STARTED',
+        reference,
+        amountInCents,
+        currency: PAYMENT_CURRENCY,
+        createdAt: serverTimestamp(),
+      });
+      pendingOrderRef.current = { id: orderRef.id, reference };
 
-    setWompiUrl(url);
-    setShowWompi(true);
+      const signed = await requestWompiSignature({
+        orderId: orderRef.id,
+        reference,
+        amountInCents,
+        currency: PAYMENT_CURRENCY,
+      });
+
+      setWompiUrl(
+        buildWompiCheckoutUrl({
+          publicKey: String(publicKey),
+          amountInCents: signed.amountInCents,
+          currency: signed.currency,
+          reference: signed.reference,
+          redirectUrl: String(redirectUrl),
+          signature: signed.signature,
+          customerName: formData.name,
+          customerPhone: formData.phone,
+        }),
+      );
+      setShowWompi(true);
+    } catch (error) {
+      console.error('Error preparing card payment:', error);
+      Alert.alert('Error en el Pago', paymentErrorMessage(error));
+    } finally {
+      setIsPreparingPayment(false);
+    }
   };
 
   const handleCashOrder = async () => {
     try {
       if (db) {
         const orderData = {
-          userId: 'guest',
-          customerName: formData.name,
-          contact: formData.phone,
-          address: deliveryType === 'delivery' ? formData.address : 'Recoger en tienda',
-          deliveryType,
-          branch,
-          notes: formData.notes || '',
-          items: cart.map(item => ({
-            id: item.id,
-            name: item.name,
-            quantity: item.quantity,
-            price: item.price,
-          })),
-          totalAmount: total,
+          ...buildOrderBase(),
           paymentMethod: 'efectivo',
           status: 'pending',
           createdAt: serverTimestamp(),
@@ -154,39 +181,19 @@ export default function CheckoutScreen() {
     }
   };
 
-  const handlePaymentSuccess = async (transactionId: string, status: 'APPROVED' | 'PENDING' | 'DECLINED' | 'VOIDED' | 'ERROR') => {
+  const handlePaymentSuccess = async (transactionId: string, _clientStatus: WompiTransactionStatus) => {
     setShowWompi(false);
-    
-    try {
-      if (db) {
-        const orderData = {
-          userId: 'guest',
-          customerName: formData.name,
-          contact: formData.phone,
-          address: deliveryType === 'delivery' ? formData.address : 'Recoger en tienda',
-          deliveryType,
-          branch,
-          notes: formData.notes || '',
-          items: cart.map(item => ({
-            id: item.id,
-            name: item.name,
-            quantity: item.quantity,
-            price: item.price,
-          })),
-          totalAmount: total,
-          paymentMethod: 'tarjeta',
-          transactionId,
-          paymentStatus: status,
-          currency: process.env.EXPO_PUBLIC_CURRENCY ?? process.env.EXPO_PUBLIC_CURRENC ?? 'COP',
-          status: status === 'APPROVED' 
-            ? 'paid' 
-            : status === 'PENDING' 
-            ? 'pending_payment' 
-            : 'payment_failed',
-          createdAt: serverTimestamp(),
-        };
 
-        await addDoc(collection(db, 'pedidos'), orderData);
+    const pendingOrder = pendingOrderRef.current;
+    try {
+      if (!pendingOrder) {
+        throw new Error('No pending order for this payment');
+      }
+      // The backend checks the transaction with Wompi and updates the order; the app trusts only its answer.
+      const { transactionStatus: status } = await confirmWompiPayment(pendingOrder.id, transactionId);
+
+      if (status === 'APPROVED' || status === 'PENDING') {
+        pendingOrderRef.current = null;
       }
 
       if (status === 'APPROVED') {
@@ -217,10 +224,10 @@ export default function CheckoutScreen() {
         );
       }
     } catch (error) {
-      console.error('Error saving card order:', error);
+      console.error('Error confirming card payment:', error);
       Alert.alert(
         'Error',
-        'Hubo un problema al guardar tu pedido. Por favor contacta soporte con el ID: ' + transactionId
+        'No pudimos confirmar tu pago. Por favor contacta soporte con el ID: ' + transactionId
       );
     }
   };
@@ -415,10 +422,13 @@ export default function CheckoutScreen() {
 
         <View style={styles.footer}>
           <TouchableOpacity
-            style={styles.submitButton}
+            style={[styles.submitButton, isPreparingPayment && styles.submitButtonDisabled]}
             onPress={handleSubmit}
+            disabled={isPreparingPayment}
           >
-            <Text style={styles.submitButtonText}>Confirmar Pedido</Text>
+            <Text style={styles.submitButtonText}>
+              {isPreparingPayment ? 'Preparando pago...' : 'Confirmar Pedido'}
+            </Text>
           </TouchableOpacity>
           
           {currentUser && (
@@ -624,6 +634,9 @@ const styles = StyleSheet.create({
     paddingVertical: 16,
     borderRadius: 12,
     alignItems: 'center',
+  },
+  submitButtonDisabled: {
+    opacity: 0.6,
   },
   submitButtonText: {
     color: '#FFFFFF',

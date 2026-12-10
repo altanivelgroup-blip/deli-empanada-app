@@ -22,6 +22,10 @@ interface WebViewNativeEvent {
   };
 }
 
+const WOMPI_API_BASE = (process.env.EXPO_PUBLIC_WOMPI_PUBLIC_KEY ?? '').startsWith('pub_test_')
+  ? 'https://sandbox.wompi.co/v1'
+  : 'https://production.wompi.co/v1';
+
 const WompiCheckout: React.FC<WompiCheckoutProps> = ({ url, onClose, onSuccess, onError }) => {
   const handledTransactionRef = useRef<string | null>(null);
 
@@ -52,7 +56,7 @@ const WompiCheckout: React.FC<WompiCheckoutProps> = ({ url, onClose, onSuccess, 
   const verifyTransaction = async (transactionId: string) => {
     try {
       const response = await fetch(
-        `https://production.wompi.co/v1/transactions/${transactionId}`,
+        `${WOMPI_API_BASE}/transactions/${encodeURIComponent(transactionId)}`,
         {
           method: 'GET',
           headers: {

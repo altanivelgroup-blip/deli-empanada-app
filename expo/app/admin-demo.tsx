@@ -78,7 +78,7 @@ export default function AdminDemoScreen() {
 
   const stopAutoGeneration = () => {
     if (intervalId) {
-      clearInterval(intervalId as unknown as NodeJS.Timeout);
+      clearInterval(intervalId as unknown as ReturnType<typeof setInterval>);
       setIntervalId(null);
     }
     setIsAutoGenerating(false);
@@ -105,7 +105,7 @@ export default function AdminDemoScreen() {
   useEffect(() => {
     return () => {
       if (intervalId) {
-        clearInterval(intervalId as unknown as NodeJS.Timeout);
+        clearInterval(intervalId as unknown as ReturnType<typeof setInterval>);
       }
     };
   }, [intervalId]);
